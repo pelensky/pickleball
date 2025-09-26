@@ -1,0 +1,248 @@
+#!/usr/bin/env ruby
+
+require 'stringio'
+require_relative '../lib/pickleball'
+
+def analyze_break_patterns(players, solution)
+  break_sequences = []
+  
+  solution.each_with_index do |game, game_index|
+    serving_team, receiving_team = game
+    all_players_in_game = serving_team + receiving_team
+    resting_players = (1..players).to_a - all_players_in_game
+    
+    if resting_players.any?
+      break_sequences << {
+        game: game_index + 1,
+        resting: resting_players,
+        count: resting_players.length
+      }
+    end
+  end
+  
+  break_sequences
+end
+
+def display_break_analysis(players, solution)
+  break_patterns = analyze_break_patterns(players, solution)
+  
+  Pickleball::ConsoleOutput.break_pattern_analysis_header
+  if break_patterns.empty?
+    Pickleball::ConsoleOutput.no_breaks_found
+  else
+    Pickleball::ConsoleOutput.break_sequences_header
+    break_patterns.each do |pattern|
+      Pickleball::ConsoleOutput.break_sequence(pattern[:game], pattern[:resting], pattern[:count])
+    end
+    
+    if players == 5
+      sequential_count = 0
+      break_patterns.each_cons(2) do |current, next_break|
+        if current[:resting].length == 1 && next_break[:resting].length == 1
+          if next_break[:resting][0] == current[:resting][0] + 1
+            sequential_count += 1
+          end
+        end
+      end
+      Pickleball::ConsoleOutput.sequential_breaks_count(sequential_count)
+    end
+  end
+  puts
+end
+
+def save_best_csv_to_results(players, games, score, solution, results_dir, include_early_start_bonus = false)
+  csv_generator = Object.new
+  csv_generator.extend(Pickleball::CSVGeneration)
+  csv_generator.extend(Pickleball::FairnessCalculations)
+  csv_content = csv_generator.generate_csv_from_solution(players, games, solution, include_early_start_bonus: include_early_start_bonus)
+  
+  filename = "#{players}_players_#{games}_games_fairness_#{score}.csv"
+  filepath = File.join(results_dir, filename)
+  
+  cleanup_old_results(players, games, results_dir)
+  
+  File.write(filepath, csv_content)
+  
+  Pickleball::ConsoleOutput.solution_saved_to(filepath)
+end
+
+def cleanup_old_results(players, games, results_dir)
+  pattern = "#{players}_players_#{games}_games_fairness_*.csv"
+  Dir.glob(File.join(results_dir, pattern)).each do |file|
+    File.delete(file)
+  end
+end
+
+def run_optimization(players, games, iterations = 5000, include_early_start_bonus = true, is_pedantic = false)
+  Pickleball::ConsoleOutput.optimization_header(players, games, iterations)
+
+
+  best_solutions = {}
+  perfect_solutions = {}
+  found_perfect = false
+
+  original_stdout = $stdout
+  $stdout = StringIO.new
+
+  iterations.times do |i|
+    pickleball = Pickleball::Schedule.new(players, games, is_pedantic)
+    solution = pickleball.games.map { |g| [g.serving_players, g.receiving_players] }
+            score = Pickleball::Schedule.calculate_overall_fairness_score(players, games, solution, include_early_start_bonus: include_early_start_bonus)
+
+    cache_key = "#{players}_#{games}"
+
+    is_perfect_score = (score >= 100)
+    
+    if is_perfect_score
+      perfect_solutions[cache_key] ||= []
+      perfect_solutions[cache_key] << {
+        score: score,
+        solution: solution,
+        iteration: i + 1
+      }
+      
+      Pickleball::Cache.set(players, games, solution, score)
+      
+      $stdout = original_stdout
+      if score >= 100
+        Pickleball::ConsoleOutput.perfect_solution_found_at_iteration(i + 1, score)
+      else
+        Pickleball::ConsoleOutput.theoretical_maximum_reached(i + 1, score)
+      end
+      $stdout = StringIO.new
+      
+      found_perfect = true
+      break
+    elsif score > (best_solutions[cache_key]&.dig(:score) || 0)
+      best_solutions[cache_key] = {
+        score: score,
+        solution: solution,
+        iteration: i + 1
+      }
+      
+      Pickleball::Cache.set(players, games, solution, score)
+      
+      $stdout = original_stdout
+      Pickleball::ConsoleOutput.new_best_solution_found(i + 1, score)
+      $stdout = StringIO.new
+    end
+
+
+    next unless (i + 1) % 100 == 0
+
+    $stdout = original_stdout
+    Pickleball::ConsoleOutput.progress_update("Progress: #{i + 1}/#{iterations} iterations completed")
+    $stdout = StringIO.new
+  end
+
+  $stdout = original_stdout
+
+  Pickleball::ConsoleOutput.optimization_results_header
+
+  cache_key = "#{players}_#{games}"
+  
+  results_dir = "results"
+  Dir.mkdir(results_dir) unless Dir.exist?(results_dir)
+
+  if perfect_solutions[cache_key]&.any?
+    perfect_count = perfect_solutions[cache_key].length
+    Pickleball::ConsoleOutput.perfect_solutions_found(perfect_count, perfect_solutions[cache_key].first[:iteration], perfect_solutions[cache_key].last[:iteration])
+    
+    best_solution = perfect_solutions[cache_key].first
+    save_best_csv_to_results(players, games, best_solution[:score], best_solution[:solution], results_dir, include_early_start_bonus)
+    
+    display_break_analysis(players, best_solution[:solution])
+    
+  else
+    best = best_solutions[cache_key]
+    if best
+      Pickleball::ConsoleOutput.best_solution_summary(best[:score], best[:iteration])
+      
+      save_best_csv_to_results(players, games, best[:score], best[:solution], results_dir, include_early_start_bonus)
+      
+      display_break_analysis(players, best[:solution])
+      
+    else
+      Pickleball::ConsoleOutput.no_solutions_found
+    end
+  end
+
+  Pickleball::ConsoleOutput.cache_statistics_header
+  stats = Pickleball::Cache.stats
+  Pickleball::ConsoleOutput.cache_statistics(stats)
+
+  Pickleball::ConsoleOutput.recommendations_header
+  if perfect_solutions[cache_key]&.any?
+    Pickleball::ConsoleOutput.perfect_solutions_recommendation
+  else
+    best = best_solutions[cache_key]
+    if best && best[:score] >= 98
+      Pickleball::ConsoleOutput.excellent_solutions_recommendation(best[:score])
+    elsif best && best[:score] >= 95
+      Pickleball::ConsoleOutput.good_solutions_recommendation(best[:score])
+    elsif best && best[:score] >= 74
+      Pickleball::ConsoleOutput.fair_solutions_recommendation(best[:score])
+    elsif best
+      Pickleball::ConsoleOutput.poor_solutions_recommendation(best[:score])
+    else
+      Pickleball::ConsoleOutput.challenging_configuration_recommendation
+    end
+  end
+end
+
+APPROVED_CONFIGURATIONS = [
+  [4, 3],
+  [5, 5],
+  [6, 6],
+  [7, 6]
+].freeze
+
+def run_multiple_configurations(is_pedantic = false, custom_iterations = nil)
+  Pickleball::ConsoleOutput.multi_configuration_header
+
+  configurations = APPROVED_CONFIGURATIONS
+  iterations = custom_iterations || (is_pedantic ? 5000 : 1000)
+
+  configurations.each do |players, games|
+    Pickleball::ConsoleOutput.testing_configuration(players, games)
+    
+    run_optimization(players, games, iterations, true, is_pedantic)
+    
+    Pickleball::ConsoleOutput.configuration_separator
+  end
+
+  Pickleball::ConsoleOutput.final_cache_statistics_header
+  stats = Pickleball::Cache.stats
+  Pickleball::ConsoleOutput.cache_statistics(stats)
+end
+
+if ARGV.length == 1 && ARGV[0] == 'all'
+  run_multiple_configurations(false)
+elsif ARGV.length == 2 && ARGV[0] == 'all' && ARGV[1] == '--pedantic'
+  run_multiple_configurations(true)
+elsif ARGV.length == 3 && ARGV[0] == 'all' && ARGV[1] == '--pedantic'
+  custom_iterations = ARGV[2].to_i
+  run_multiple_configurations(true, custom_iterations)
+elsif ARGV.length >= 2
+  players = ARGV[0].to_i
+  games = ARGV[1].to_i
+  is_pedantic = ARGV.include?('--pedantic')
+  numeric_args = ARGV.select { |arg| arg.match?(/^\d+$/) }
+  iterations = (numeric_args.length > 2 ? numeric_args[2].to_i : nil) || (is_pedantic ? 5000 : 1000)
+
+  if players < 2 || games < 1
+    Pickleball::ConsoleOutput.invalid_parameters_error
+    exit 1
+  end
+
+  run_optimization(players, games, iterations, true)
+elsif ARGV.length == 1 && ARGV[0] == 'clear_cache'
+  Pickleball::Cache.clear
+  Pickleball::ConsoleOutput.cache_cleared
+elsif ARGV.length == 1 && ARGV[0] == 'stats'
+  stats = Pickleball::Cache.stats
+  Pickleball::ConsoleOutput.cache_statistics_header
+  Pickleball::ConsoleOutput.cache_statistics(stats)
+else
+  Pickleball::ConsoleOutput.usage_instructions
+end

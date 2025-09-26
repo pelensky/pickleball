@@ -1,0 +1,17 @@
+# StandardRB configuration
+# See: https://github.com/standardrb/standard
+
+# Ignore certain files/directories
+ignore:
+  - "cache/**/*"
+  - "results/**/*"
+  - "*.csv"
+
+# Ruby version for syntax checking
+ruby_version: 3.3
+
+# Fix automatically when possible
+fix: true
+
+# Parallel processing
+parallel: true
